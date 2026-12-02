@@ -19,6 +19,7 @@ Sources (pinned where versioned):
 from __future__ import annotations
 
 import hashlib
+import tempfile
 import sys
 import urllib.request
 from pathlib import Path
@@ -59,23 +60,44 @@ def _download(url: str, dest: Path) -> None:
     print(f"  fetched {dest.relative_to(RAW)}  ({dest.stat().st_size/1e6:.1f} MB)")
 
 
-def _acs_cook_tracts(table: str) -> None:
-    """Stream a nationwide ACS summary file and keep only Cook County tracts."""
+def acs_cache_valid(table: str) -> bool:
     dest = RAW / "acs" / f"{table}.dat"
-    if dest.exists() and dest.stat().st_size > 0:
+    marker = dest.with_suffix(".complete")
+    try:
+        return dest.stat().st_size > 0 and marker.read_text().strip() == sha256(dest)
+    except FileNotFoundError:
+        return False
+
+
+def _acs_cook_tracts(table: str) -> None:
+    """Publish only complete Cook County extracts, including after retries."""
+    dest = RAW / "acs" / f"{table}.dat"
+    if acs_cache_valid(table):
         print(f"  exists  acs/{table}.dat")
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
     url = f"{ACS}/acsdt5y2023-{table}.dat"
     n = 0
-    with urllib.request.urlopen(url, timeout=600) as r, open(dest, "w") as out:
-        header = r.readline().decode()
-        out.write(header)
-        for raw in r:
-            line = raw.decode()
-            if line.startswith("1400000US17031"):
-                out.write(line)
-                n += 1
+    with tempfile.TemporaryDirectory(dir=dest.parent) as staging:
+        partial = Path(staging) / dest.name
+        with urllib.request.urlopen(url, timeout=600) as response, partial.open("wb") as out:
+            header = response.readline()
+            if not header.strip():
+                raise ValueError(f"ACS {table} returned an empty header")
+            out.write(header)
+            received = len(header)
+            for row in response:
+                received += len(row)
+                if row.startswith(b"1400000US17031"):
+                    out.write(row)
+                    n += 1
+            expected = response.getheader("Content-Length")
+            if not n or (expected is not None and received != int(expected)):
+                raise ValueError(f"Incomplete ACS {table} download")
+        marker = Path(staging) / "complete"
+        marker.write_text(sha256(partial))
+        partial.replace(dest)
+        marker.replace(dest.with_suffix(".complete"))
     print(f"  fetched acs/{table}.dat  ({n} Cook County tracts)")
 
 
@@ -95,7 +117,7 @@ def main() -> int:
         _acs_cook_tracts(t)
     with open(RAW / "MANIFEST.txt", "w") as m:
         for p in sorted(RAW.rglob("*")):
-            if p.is_file() and p.name != "MANIFEST.txt":
+            if p.is_file() and p.name != "MANIFEST.txt" and p.suffix != ".complete":
                 m.write(f"{sha256(p)}  {p.stat().st_size:>11}  {p.relative_to(RAW)}\n")
     print("Done. Checksums written to data/raw/MANIFEST.txt")
     return 0

@@ -15,8 +15,10 @@ warnings.filterwarnings("ignore")
 
 def main(skip_solve: bool = False, skip_etl: bool = False):
     from config import DATA_RAW, DATA_PROC
-    if not (DATA_RAW / "MANIFEST.txt").exists():
-        import fetch_data
+    import fetch_data
+    if not (DATA_RAW / "MANIFEST.txt").exists() or not all(
+        fetch_data.acs_cache_valid(table) for table in fetch_data.ACS_TABLES
+    ):
         fetch_data.main()
     if not skip_etl or not (DATA_PROC / "zones.csv").exists():
         import etl_pipeline
